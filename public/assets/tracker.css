@@ -303,15 +303,17 @@ a.cl-row:hover{background:var(--card)}
 .rep-h h2{font-family:var(--display);font-weight:400;font-size:26px;letter-spacing:.03em}
 .rep-sub{font-size:13px;margin-bottom:8px}
 .sheet-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
-.sheet{border-collapse:separate;border-spacing:0;width:100%;min-width:1180px;table-layout:fixed;font-size:13px;font-variant-numeric:tabular-nums}
-.sheet th,.sheet td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+.sheet{border-collapse:separate;border-spacing:0;width:100%;min-width:1730px;table-layout:fixed;font-size:13px;font-variant-numeric:tabular-nums}
+.sheet th,.sheet td{padding:8px 12px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
 .sheet thead th{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);font-weight:600;background:var(--card)}
 .sheet .sticky{position:sticky;left:0;z-index:2;text-align:left;background:var(--panel);overflow:hidden;text-overflow:ellipsis;border-right:1px solid var(--line)}
 .sheet thead .sticky{background:var(--card)}
 .sheet .sticky a{color:var(--text);text-decoration:none;font-weight:600}
 .sheet .sticky a:hover{color:var(--gold)}
 .sheet .st{text-align:left}
-.sheet col.c-name{width:230px}.sheet col.c-st{width:112px}.sheet col.c-tot{width:110px}
+.sheet col.c-name{width:230px}.sheet col.c-st{width:112px}.sheet col.c-tot{width:124px}
+/* Month columns: wide enough for bold amounts like -$3,408.57 so neighbors never touch. */
+.sheet col:not([class]){width:104px}
 .sheet .tot{font-weight:700;background:rgba(255,255,255,.025)}
 .sheet .now{background:rgba(245,216,90,.05)}
 .sheet thead th.now{color:var(--gold)}
