@@ -304,7 +304,7 @@ a.cl-row:hover{background:var(--card)}
 .rep-sub{font-size:13px;margin-bottom:8px}
 .sheet-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
 .sheet{border-collapse:separate;border-spacing:0;width:100%;min-width:1180px;table-layout:fixed;font-size:13px;font-variant-numeric:tabular-nums}
-.sheet th,.sheet td{padding:8px 12px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+.sheet th,.sheet td{padding:8px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
 .sheet thead th{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);font-weight:600;background:var(--card)}
 .sheet .sticky{position:sticky;left:0;z-index:2;text-align:left;background:var(--panel);overflow:hidden;text-overflow:ellipsis;border-right:1px solid var(--line)}
 .sheet thead .sticky{background:var(--card)}
@@ -725,5 +725,5 @@ tr.has-det[aria-expanded="true"] .det-tog::before{content:"\25BE";color:var(--go
 .al-day-sheet td,.al-day-sheet th{white-space:nowrap}
 .sheet.al-day-sheet{min-width:780px;table-layout:auto}
 /* Reports month tables: month columns wide enough for bold amounts like -$3,408.57 so neighbors never touch. */
-.rep-sec .sheet{min-width:1730px}
-.rep-sec .sheet col:not([class]){width:104px}
+.rep-sec .sheet{min-width:1570px}
+.rep-sec .sheet col:not([class]){width:92px}
