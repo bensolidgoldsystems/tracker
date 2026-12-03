@@ -12,7 +12,9 @@
 //   - when each client's ads went live / paused -> public.ad_events (source 'meta').
 // Called by pg_cron (x-cron-secret header; full sync hourly, {action:"leads"} every 2 minutes) and by "Sync now" in Tracker Settings
 // (signed-in team member whose sign-in passed email 2FA).
-// Secrets: META_ACCESS_TOKEN (system user token, ads_read), optional META_API_VERSION.
+// Secrets: META_ACCESS_TOKEN (system user token, never expires: ads_read, ads_management (lets it give itself
+// access to new ad accounts), business_management, leads_retrieval, pages_*), optional META_API_VERSION.
+// Onboarding clients switch to active when their ads first go live (other statuses stay manual).
 // Cron secret: Supabase Vault 'meta_sync_secret' (see supabase/sql/meta-sync.sql).
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -244,7 +246,7 @@ async function syncAdDaily(acct: string, token: string, sinceOverride?: string):
 
 // Ads live / paused per client, from Meta: a day is "live" when the client's accounts spent $1+;
 // a gap of more than GAP_DAYS without spend means the ads were paused (dated the day after the last
-// spend). Today's state also uses whether any campaign is ACTIVE, so a pause shows within the hour.
+// spend). Today's state also uses whether any ad is ACTIVE, so a pause shows within the hour.
 const GAP_DAYS = 3;
 async function syncAdEvents(clients: any[], delivering: Record<string, boolean>) {
   const today = nyDate(new Date().toISOString());
@@ -291,10 +293,20 @@ async function syncAdEvents(clients: any[], delivering: Record<string, boolean>)
       if (was) r.seen_at = was.seen_at;
     }
     if (staleRows.length) await db.from("ad_events").delete().in("id", staleRows.map((o: any) => o.id));
+    let addedLatest = false;
+    const latest = rows[rows.length - 1];
     for (const r of add) {
       const { error } = await db.from("ad_events").insert(r);
       if (error && error.code !== "23505") throw error;   // 23505: another run just added the same date
-      if (!error) made++;
+      if (!error) { made++; if (r === latest) addedLatest = true; }
+    }
+    // An onboarding client whose ads just went live becomes active. Nothing else changes on its own:
+    // spend alone can't tell SGS's ads from ads a client runs themselves, so active/paused/churned
+    // stay manual (Overview still shows each ads on/off change).
+    if (addedLatest && latest.kind !== "paused" && c.status === "onboarding") {
+      const { error } = await db.from("clients").update({ status: "active" }).eq("id", c.id);
+      if (error) throw error;
+      c.status = "active";
     }
   }
   return made;
@@ -517,12 +529,13 @@ async function runSync(trigger: string, sinceOverride?: string) {
         await db.from("meta_ad_accounts").upsert({ ad_account_id: id, last_error: msg.slice(0, 500) }, { onConflict: "ad_account_id" });
       }
     }
-    // 3. Is anything running right now? (an ACTIVE campaign in the account)
+    // 3. Is anything running right now? (an ACTIVE ad: its ad set and campaign are on too; a campaign
+    // can show ACTIVE while every ad set or ad in it is paused)
     const delivering: Record<string, boolean> = {};
     for (const id of ids) {
       if (!acctClient[id]) continue;
       try {
-        const r = await graph("/act_" + id + "/campaigns", { effective_status: JSON.stringify(["ACTIVE"]), fields: "id", limit: "1" }, token);
+        const r = await graph("/act_" + id + "/ads", { effective_status: JSON.stringify(["ACTIVE"]), fields: "id", limit: "1" }, token);
         delivering[id] = !!(r.data && r.data.length);
         await db.from("meta_ad_accounts").upsert({ ad_account_id: id, delivering: delivering[id], delivering_at: new Date().toISOString() }, { onConflict: "ad_account_id" });
       } catch (_) { /* unknown: spend history decides */ }
@@ -536,7 +549,7 @@ async function runSync(trigger: string, sinceOverride?: string) {
     const message = (assigned.accounts.length ? "Gave Tracker access to new ad account(s): " + assigned.accounts.join(", ") + ". " : "") +
       (assigned.pages.length ? "Gave Tracker access to new Page(s): " + assigned.pages.join(", ") + ". " : "") +
       (autoLinked ? autoLinked + " new ad account(s) linked to clients. " : "") +
-      (assigned.problems.length ? "Auto-access: " + assigned.problems.join(" | ").slice(0, 300) + ". " : "") +
+      (assigned.problems.length ? "Auto-access: " + assigned.problems.join(" | ").slice(0, 700) + ". " : "") +
       (adEvents ? adEvents + " ads on/off change(s). " : "") + (lr.added ? lr.added + " new lead(s). " : "") + (lr.problems.length ? "Leads: " + lr.problems.join(" | ").slice(0, 400) + ". " : "") + (charges ? charges + " new card charge(s). " : "") + (problems.length ? problems.length + " account(s) failed: " + problems.join(" | ").slice(0, 850) : "");
     const ok = !problems.length && !lr.problems.length;
     await db.from("meta_sync_runs").update({ finished_at: new Date().toISOString(), ok, accounts, rows, message }).eq("id", run?.id);

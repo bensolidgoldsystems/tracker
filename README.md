@@ -17,7 +17,7 @@ Full roadmap: month-end documents, Stripe sync, pay-per-lead charging (see the p
 ## Meta ads (automatic)
 
 Supabase Edge Function `meta-sync` pulls, for every ad account the SGS Meta system user can see: daily spend and leads (`meta_daily`, leads feed pay-per-lead), the balance not yet charged and the card on file (`meta_ad_accounts`), and, for clients whose ad spend we pay, the actual card charges from the account's activity log (`money_entries`, source `meta_api`, deduped by Meta transaction ID). It runs every morning (pg_cron job `meta-sync-daily`, 10:20 UTC) and from **Settings → Meta ads → Sync now**.
-- Needs the Supabase Edge Function secret `META_ACCESS_TOKEN` (system user token with `ads_read`). Optional `META_API_VERSION` (default v23.0).
+- Needs the Supabase Edge Function secret `META_ACCESS_TOKEN` (system user token that never expires, with `ads_read`, `ads_management` (so it can give itself access to new client ad accounts), `business_management`, `leads_retrieval` and the `pages_*` permissions). Optional `META_API_VERSION` (default v23.0).
 - Ad spend on Reports = actual Meta charges on our cards: imported billing reports (`meta_csv`) and synced charges after that (`meta_api`). "At Meta, not yet charged" is the account balance waiting for the next billing threshold.
 - Link ad accounts to clients in Settings → Meta ads.
 
