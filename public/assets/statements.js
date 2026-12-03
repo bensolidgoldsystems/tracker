@@ -7,6 +7,9 @@
      4. Everything else: labelled by hand once per merchant (fin_rules), or flagged "needs a label"
    A check runs on a calendar month using every statement line dated in it, so statements that close
    mid-month (the cards close on the 2nd and 27th) still line up with the bank's month.
+   Live bank feed (bank-sync Edge Function, Stripe Financial Connections, read-only): linked Chase accounts
+   send their transactions to bank_txns. Days an uploaded statement covers use the statement's lines;
+   days after it use the live lines, so the checks run right up to today.
    tracker.js calls SGSStatements.init(helpers) and .route(hash, el). export.js uses compute() and files(). */
 (function () {
   "use strict";
@@ -20,7 +23,8 @@
   var CARDPAY_BANK = /PAYMENT TO .*CARD|CARD ENDING IN|CREDIT CRD|CARDMEMBER SERV|EPAY.*CARD/i;
   var CARDPAY_CARD = /PAYMENT THANK YOU|AUTOMATIC PAYMENT|PAYMENT RECEIVED|AUTOPAY PAYMENT/i;
 
-  var st = { accounts: [], statements: [], rules: [], loaded: 0, gen: 0 };
+  var st = { accounts: [], statements: [], rules: [], links: [], live: {}, feed: null, loaded: 0, gen: 0 };
+  var STRIPE_JS = "https://js.stripe.com/v3/";
 
   /* ---------- small helpers ---------- */
   function $(id) { return document.getElementById(id); }
@@ -65,8 +69,25 @@
       all(function () { return T.sb.from("statements").select("*").order("period_end", { ascending: false }).order("id"); }),
       q(T.sb.from("fin_rules").select("*").order("pattern"))
     ]);
-    st.accounts = r[0]; st.statements = r[1]; st.rules = r[2]; st.loaded = Date.now();
+    st.accounts = r[0]; st.statements = r[1]; st.rules = r[2];
+    // Live feed: which Tracker accounts it covers, from the first transaction to the last sync.
+    st.links = []; st.live = {};
+    try {
+      st.links = await q(T.sb.from("bank_links").select("*").neq("status", "disconnected").order("created_at"));
+      for (var i = 0; i < st.links.length; i++) {
+        var l = st.links[i];
+        if (!l.account_id || !l.synced_at) { continue; }
+        var first = await q(T.sb.from("bank_txns").select("txn_date").eq("fc_account_id", l.fc_account_id).order("txn_date").limit(1));
+        var through = nyToday(new Date(l.synced_at));
+        var from = first.length ? first[0].txn_date : through;
+        var cur = st.live[l.account_id];
+        st.live[l.account_id] = cur ? { from: cur.from < from ? cur.from : from, through: cur.through > through ? cur.through : through } : { from: from, through: through };
+      }
+    } catch (e) { st.links = []; st.live = {}; }   // feed tables not there: statements only
+    st.loaded = Date.now();
   }
+  function nyToday(d) { return new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" }).format(d || new Date()); }
+  function liveCovers(acctId, date) { var l = st.live[acctId]; return !!(l && date >= l.from && date <= l.through); }
   function invalidate() { st.loaded = 0; }
   function ruleFor(desc) {
     var key = window.SGSStmtParse.merchantKey(desc), best = null;
@@ -77,7 +98,8 @@
   // Statements whose period overlaps [a, b].
   function overlapping(a, b) { return st.statements.filter(function (s) { return (s.period_start || s.month) <= b && (s.period_end || lastDay(s.month.slice(0, 7))) >= a; }); }
   function coveredAfter(acctId, date) { return covered(acctId, date) && covered(acctId, addDays(date, 3)); }
-  function covered(acctId, date) {
+  function covered(acctId, date) { return stmtCovers(acctId, date) || liveCovers(acctId, date); }
+  function stmtCovers(acctId, date) {
     return st.statements.some(function (s) { return s.account_id === acctId && s.period_start && s.period_end && s.period_start <= date && s.period_end >= date; });
   }
 
@@ -109,6 +131,15 @@
       T.fn("stripe-sync", { action: "payouts", since: lo, until: hi }).catch(function (e) { return { ok: false, error: e.message }; })
     ]);
     var txns = res[0], clientName = {};
+    // Live lines fill the days no uploaded statement covers (pending ones included, voided ones not).
+    if (st.links.length) {
+      var live = await all(function () { return T.sb.from("bank_txns").select("*").neq("status", "void").not("account_id", "is", null).gte("txn_date", lo).lte("txn_date", hi).order("txn_date").order("id"); });
+      live.forEach(function (t) {
+        if (stmtCovers(t.account_id, t.txn_date)) { return; }
+        txns.push({ id: t.id, account_id: t.account_id, txn_date: t.txn_date, description: t.description + (t.status === "pending" ? " (pending)" : ""), amount: Number(t.amount), label: t.label, _live: true });
+      });
+      txns.sort(function (a, b) { return a.txn_date < b.txn_date ? -1 : a.txn_date > b.txn_date ? 1 : 0; });
+    }
     res[2].forEach(function (c) { clientName[c.id] = c.business_name; });
     var acct = {}; st.accounts.forEach(function (a) { acct[a.id] = a; });
     var cards = st.accounts.filter(function (a) { return a.kind === "card"; });
@@ -124,7 +155,8 @@
       while (d <= end) { if (!covered(a.id, d)) { missing.push(d); } d = addDays(d, 1); }
       // A statement that ends a day or three before month-end (weekend) still counts as covering the month.
       var nearEnd = list.length && missing.length && missing[missing.length - 1] === end && missing[0] > start && days(missing[0], end) <= 3 && missing.length === days(missing[0], end) + 1;
-      return { account: a, statements: list, full: !missing.length, ok: !missing.length || !!nearEnd, missingFrom: missing[0] || null, missingTo: missing[missing.length - 1] || null, adds: list.every(function (s) { return !/does not add up/.test(s.parse_note); }) };
+      var lv = st.live[a.id] && st.live[a.id].through >= start && st.live[a.id].from <= end ? st.live[a.id] : null;
+      return { account: a, statements: list, live: lv, full: !missing.length, ok: !missing.length || !!nearEnd, missingFrom: missing[0] || null, missingTo: missing[missing.length - 1] || null, adds: list.every(function (s) { return !/does not add up/.test(s.parse_note); }) };
     });
 
     // 1. Meta charges on the cards.
@@ -226,15 +258,99 @@
       '<button class="btn gold" id="stmPackage">Month-end package</button></div></div>' +
       '<div class="fin-range"><div class="al-dates"><label>Month <input class="inp" type="month" id="stmMonth" value="' + mk + '"></label></div>' +
       '<span class="muted" style="font-size:13px">' + st.statements.length + " statement" + (st.statements.length === 1 ? "" : "s") + " saved</span></div>" +
+      '<div id="stmFeed"></div>' +
       '<div id="stmBody"><p class="muted">Checking ' + esc(monthLong(mk)) + "...</p></div></div>";
     $("stmMonth").onchange = function () { if (/^\d{4}-\d{2}$/.test(this.value)) { location.hash = "finance/statements/" + this.value; } };
     $("stmPackage").onclick = function () { window.SGSExport.openPackage({ T: T, from: mk, to: mk }); };
+    drawFeed(el, writer);
     if (writer) { $("stmFiles").onchange = function () { var f = Array.prototype.slice.call(this.files); this.value = ""; if (f.length) { uploadFlow(f, el); } }; }
     var r;
     try { r = await compute(mk); } catch (e) { if (gen === st.gen) { $("stmBody").innerHTML = '<p class="muted">' + esc(e.message) + "</p>"; } return; }
     if (gen !== st.gen) { return; }
     $("stmBody").innerHTML = body(r, writer);
     wire(r, el);
+  }
+
+  /* ---------- live bank feed ---------- */
+  function ago(ts) {
+    if (!ts) { return "never"; }
+    var m = Math.round((Date.now() - new Date(ts).getTime()) / 60000);
+    return m < 2 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.round(m / 60) + " h ago" : Math.round(m / 1440) + " d ago";
+  }
+  async function drawFeed(el, writer) {
+    var box = $("stmFeed"); if (!box) { return; }
+    if (st.feed === null) {
+      try { var c = await T.fn("bank-sync", { action: "config" }); st.feed = !!(c && c.configured); } catch (e) { st.feed = false; }
+      box = $("stmFeed"); if (!box) { return; }
+    }
+    var links = st.links;
+    var acctOpts = function (sel) { return '<option value="">Not used in checks</option>' + st.accounts.map(function (a) { return '<option value="' + a.id + '"' + (a.id === sel ? " selected" : "") + ">" + esc(acctName(a)) + "</option>"; }).join(""); };
+    var bal = function (l) {
+      if (l.balance_current == null) { return '<span class="muted">Balance pending</span>'; }
+      return l.category === "credit" ? "<b>" + money(Math.abs(l.balance_current)) + "</b> <small class='muted'>owed</small>" :
+        "<b>" + money(l.balance_current) + "</b>" + (l.balance_available != null && l.balance_available !== l.balance_current ? " <small class='muted'>" + money(l.balance_available) + " available</small>" : "");
+    };
+    var html = '<div class="panel stm-check"><h2><span>Live from Chase</span>' + (links.length ? '<span class="badge ok">Connected</span>' : '<span class="badge">Not connected</span>') + "</h2>";
+    if (!st.feed) {
+      html += '<p class="muted" style="font-size:13px">The live feed needs two Stripe keys saved in Supabase (STRIPE_FC_KEY and STRIPE_PUBLISHABLE_KEY). Until then, upload statements as usual.</p>';
+    } else if (!links.length) {
+      html += '<p class="muted" style="font-size:13px">Link the Chase checking account and cards once. Tracker then reads balances and transactions (read-only, through Stripe) and checks each month right up to today, not just to the last statement.</p>';
+    } else {
+      html += table(["Account", "Balance", "Updated", "Checked as", ""], links.map(function (l) {
+        return row([
+          esc((l.display_name || l.institution || "Account") + (l.last4 ? " ··" + l.last4 : "")) + (l.last_error ? "<br><small class='bad'>" + esc(l.last_error) + "</small>" : l.status !== "active" ? "<br><small class='bad'>Chase access ended: connect again</small>" : ""),
+          bal(l),
+          esc(ago(l.synced_at)),
+          writer ? '<select class="inp sm" data-map="' + esc(l.fc_account_id) + '">' + acctOpts(l.account_id) + "</select>" : esc(acctName(byId(st.accounts, l.account_id))),
+          (writer ? '<a href="#" data-unlink="' + esc(l.fc_account_id) + '" class="danger">Disconnect</a>' : "")
+        ]);
+      }));
+    }
+    if (st.feed && writer) {
+      html += '<div class="cl-actions" style="margin-top:10px"><button class="btn gold" id="feedConnect">' + (links.length ? "Connect another account" : "Connect Chase") + "</button>" +
+        (links.length ? '<button class="btn" id="feedSync">Sync now</button>' : "") + "</div>";
+    }
+    box.innerHTML = html + "</div>";
+    if ($("feedConnect")) { $("feedConnect").onclick = function () { connect(this, el); }; }
+    if ($("feedSync")) {
+      $("feedSync").onclick = async function () {
+        var b = this; b.disabled = true; b.textContent = "Syncing...";
+        try {
+          var d = await T.fn("bank-sync", { action: "sync", force: true });
+          T.toast(d.ok ? "Synced. Balances and new transactions can take a few minutes to arrive from Chase." : "Sync had a problem: " + ((d.accounts || []).map(function (a) { return a.error; }).filter(Boolean)[0] || d.error || "unknown"), 4500);
+          invalidate(); route(location.hash, el);
+        } catch (e) { T.fail(e); b.disabled = false; b.textContent = "Sync now"; }
+      };
+    }
+    box.querySelectorAll("[data-map]").forEach(function (sel) {
+      sel.onchange = async function () {
+        try { await T.fn("bank-sync", { action: "map", fc_account_id: sel.dataset.map, account_id: sel.value || null }); T.toast("Saved"); invalidate(); route(location.hash, el); } catch (e) { T.fail(e); }
+      };
+    });
+    box.querySelectorAll("[data-unlink]").forEach(function (a) {
+      a.onclick = async function (e) {
+        e.preventDefault();
+        if (!confirm("Disconnect this account? Tracker stops getting its transactions (the ones already pulled stay).")) { return; }
+        try { var d = await T.fn("bank-sync", { action: "disconnect", fc_account_id: a.dataset.unlink }); if (!d.ok) { throw new Error(d.error); } T.toast("Disconnected"); invalidate(); route(location.hash, el); } catch (err) { T.fail(err); }
+      };
+    });
+  }
+  async function connect(btn, el) {
+    btn.disabled = true; var label = btn.textContent; btn.textContent = "Opening Chase...";
+    try {
+      var s = await T.fn("bank-sync", { action: "session" });
+      if (!s.ok) { throw new Error(s.error || "Couldn't start the Chase connection"); }
+      if (!window.Stripe) { await loadScript(STRIPE_JS); }
+      var r = await window.Stripe(s.publishable_key).collectFinancialConnectionsAccounts({ clientSecret: s.client_secret });
+      if (r.error) { throw new Error(r.error.message); }
+      var sess = r.financialConnectionsSession;
+      if (!sess || !sess.accounts || !sess.accounts.length) { T.toast("No accounts were linked"); btn.disabled = false; btn.textContent = label; return; }
+      btn.textContent = "Pulling transactions...";
+      var d = await T.fn("bank-sync", { action: "link", session_id: sess.id });
+      if (!d.ok) { throw new Error(d.error); }
+      T.toast(d.linked + " account" + (d.linked === 1 ? "" : "s") + " connected. Transactions can take a few minutes to arrive the first time.", 5000);
+      invalidate(); route(location.hash, el);
+    } catch (e) { T.fail(e); btn.disabled = false; btn.textContent = label; }
   }
 
   function row(cells, cls) { return "<tr" + (cls ? " class='" + cls + "'" : "") + ">" + cells.map(function (c, i) { return "<td" + (i === cells.length - 1 ? " class='amt'" : "") + ">" + c + "</td>"; }).join("") + "</tr>"; }
@@ -247,10 +363,11 @@
     var cov = '<div class="stm-accts">' + r.coverage.map(function (c) {
       return '<div class="panel stm-acct"><div class="stm-acct-h"><b>' + esc(acctName(c.account)) + "</b>" +
         (c.full ? '<span class="badge ok">Covered</span>' : c.ok ? '<span class="badge">Through ' + dShort(addDays(c.missingFrom, -1)) + "</span>" : '<span class="badge warn">' + (c.statements.length ? "Missing " + dShort(c.missingFrom) + (c.missingTo !== c.missingFrom ? "–" + dShort(c.missingTo) : "") : "Not uploaded") + "</span>") + "</div>" +
+        (c.live ? '<div class="stm-file"><span>Live from Chase through ' + esc(dShort(c.live.through > r.end ? r.end : c.live.through)) + '</span><span class="badge ok">Live</span></div>' : "") +
         (c.statements.length ? c.statements.map(function (s) {
           return '<div class="stm-file"><span>' + esc(dShort(s.period_start) + " – " + dShort(s.period_end)) + (s.parse_note ? ' <small class="' + (/does not add up/.test(s.parse_note) ? "bad" : "ok") + '">' + esc(s.parse_note) + "</small>" : "") + "</span>" +
             '<span class="stm-file-a"><a href="#" data-pdf="' + s.id + '">PDF</a> · <a href="#" data-lines="' + s.id + '">Lines</a>' + (writer ? ' · <a href="#" data-del="' + s.id + '" class="danger">Remove</a>' : "") + "</span></div>";
-        }).join("") : '<p class="muted" style="font-size:13px">No statement covers this month yet.</p>') + "</div>";
+        }).join("") : c.live ? "" : '<p class="muted" style="font-size:13px">No statement covers this month yet.</p>') + "</div>";
     }).join("") + "</div>";
 
     var m = r.meta, s = r.stripe, p = r.payments;
@@ -322,10 +439,10 @@
       if (key && key.length >= 3 && !/^(PAYMENT|ZELLE PAYMENT (FROM|TO))$/.test(key)) {
         var me = await T.sb.auth.getUser();
         await q(T.sb.from("fin_rules").upsert({ pattern: key, label: label, created_by: (me.data && me.data.user && me.data.user.email) || "" }, { onConflict: "pattern" }));
-        await q(T.sb.from("statement_txns").update({ label: label }).eq("id", t.id));
+        await q(T.sb.from(t._live ? "bank_txns" : "statement_txns").update({ label: label }).eq("id", t.id));
         T.toast("Labeled. Lines from " + key + " get \"" + label + "\" from now on.", 3500);
       } else {
-        await q(T.sb.from("statement_txns").update({ label: label }).eq("id", t.id));
+        await q(T.sb.from(t._live ? "bank_txns" : "statement_txns").update({ label: label }).eq("id", t.id));
         T.toast("Labeled");
       }
       invalidate();

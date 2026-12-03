@@ -61,6 +61,7 @@ Supabase Edge Functions (no Netlify credits; source in `supabase/functions/`):
 - `admin-users`: Admin page actions (list, invite, copy invite link, change role, sign out, remove). Admins only.
 - `meta-sync`: daily Meta spend + leads (see Meta ads above).
 - `ppl-charge`: Pay per lead tab (card on file, past lead charges, charge a day). Secret `STRIPE_SECRET_KEY`.
+- `bank-sync`: live Chase feed (Finance → Statements → Connect Chase) through Stripe Financial Connections, read-only. Balances daily, transactions copied to `bank_txns` every 3 hours (pg_cron `bank-sync`); days no uploaded statement covers are checked with the live lines. Secrets `STRIPE_FC_KEY` (restricted: Financial Connections write, Customers write) and `STRIPE_PUBLISHABLE_KEY`. Needs Financial Connections registration completed in Stripe. Schema: `supabase/sql/bank-feed.sql`.
 
 ## Giving someone access
 
