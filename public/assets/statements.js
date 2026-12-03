@@ -16,14 +16,16 @@
   var T = null;
   var PDFJS = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
   var PDFJS_WORKER = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-  var LABELS = ["Software & subscriptions", "Contractors", "Paid 633 Studios", "From 633 Studios", "Client payment", "Insurance",
-    "Bank & card fees", "Office & equipment", "Meals & entertainment", "Travel", "Gifts", "Taxes", "Owner draw / transfer", "Refund", "Other"];
+  // Labels are QuickBooks' expense categories, plus a few for money that isn't an expense.
+  // A line QuickBooks has already categorized (same amount, within a few days) takes its category.
+  var OLD_LABELS = ["Software & Subscriptions", "Contract labor", "Insurance", "Bank and credit card fees", "Office expenses", "Meals & entertainment", "Travel"];
+  var MONEY_LABELS = ["Paid 633 Studios", "From 633 Studios", "Client payment", "Owner draw / transfer", "Refund", "Taxes", "Other"];
   var META = /FACEBK|FACEBOOK|PP\*METAPLATFOR|META ?PLATFORM/i;
   var STRIPE = /\bSTRIPE\b/i;
   var CARDPAY_BANK = /PAYMENT TO .*CARD|CARD ENDING IN|CREDIT CRD|CARDMEMBER SERV|EPAY.*CARD/i;
   var CARDPAY_CARD = /PAYMENT THANK YOU|AUTOMATIC PAYMENT|PAYMENT RECEIVED|AUTOPAY PAYMENT/i;
 
-  var st = { accounts: [], statements: [], rules: [], links: [], live: {}, feed: null, loaded: 0, gen: 0 };
+  var st = { accounts: [], statements: [], rules: [], links: [], live: {}, feed: null, qbo: [], qboCats: [], loaded: 0, gen: 0 };
   var STRIPE_JS = "https://js.stripe.com/v3/";
 
   /* ---------- small helpers ---------- */
@@ -67,9 +69,29 @@
     var r = await Promise.all([
       q(T.sb.from("fin_accounts").select("*").order("sort")),
       all(function () { return T.sb.from("statements").select("*").order("period_end", { ascending: false }).order("id"); }),
-      q(T.sb.from("fin_rules").select("*").order("pattern"))
+      q(T.sb.from("fin_rules").select("*").order("pattern")),
+      q(T.sb.from("qbo_pnl").select("rows,details").eq("id", 1)).catch(function () { return []; })
     ]);
     st.accounts = r[0]; st.statements = r[1]; st.rules = r[2];
+    // QuickBooks: expense categories and the categorized transactions behind them (General Ledger).
+    st.qbo = []; st.qboCats = []; st.qboMerchant = {};
+    var p = r[3] && r[3][0];
+    if (p) {
+      (p.rows || []).forEach(function (row) { if (row.kind === "line" && /^(COGS|Expenses|OtherExpenses)$/.test(row.group || "")) { var n = String(row.name).split(":").pop().trim(); if (st.qboCats.indexOf(n) === -1) { st.qboCats.push(n); } } });
+      Object.keys(p.details || {}).forEach(function (acct) {
+        (p.details[acct] || []).forEach(function (e) { st.qbo.push({ date: e[0], amt: Math.round(Number(e[4]) * 100) / 100, acct: acct, memo: String(e[3] || "").toUpperCase(), name: String(e[2] || "").toUpperCase() }); });
+      });
+      // How QuickBooks usually categorizes each merchant (its memo is the bank's description), latest wins ties.
+      var count = {};
+      st.qbo.slice().sort(function (a, b) { return a.date < b.date ? -1 : 1; }).forEach(function (e) {
+        var k = window.SGSStmtParse.merchantKey(e.memo); if (!k || k.length < 4 || e.amt <= 0) { return; }
+        // Keyed by the merchant and by its first 7 letters ("P.SKOOL", "HIGHLEV"), since the tail varies.
+        [k, "~" + k.slice(0, 7)].forEach(function (kk) {
+          count[kk] = count[kk] || {}; count[kk][e.acct] = (count[kk][e.acct] || 0) + 1;
+          var best = st.qboMerchant[kk]; if (!best || count[kk][e.acct] >= count[kk][best]) { st.qboMerchant[kk] = e.acct; }
+        });
+      });
+    }
     // Live feed: which Tracker accounts it covers, from the first transaction to the last sync.
     st.links = []; st.live = {};
     try {
@@ -94,7 +116,41 @@
     st.rules.forEach(function (r) { if (key.indexOf(r.pattern) === 0 && (!best || r.pattern.length > best.pattern.length)) { best = r; } });
     return best;
   }
-  function labelOf(t) { if (t.label) { return t.label; } var r = ruleFor(t.description); return r ? r.label : ""; }
+  function labelOf(t) { return labelInfo(t).label; }
+  // { label, src: "you" | "quickbooks" | "rule" | "" }. Your own label wins, then QuickBooks, then the merchant rule.
+  function labelInfo(t) {
+    if (t.label) { return { label: t.label, src: "you" }; }
+    var qb = qboLabel(t); if (qb) { return { label: qb, src: "quickbooks" }; }
+    var r = ruleFor(t.description); return r ? { label: r.label, src: "rule" } : { label: "", src: "" };
+  }
+  // The QuickBooks category of the same charge: same amount (an expense in QuickBooks is a charge on the
+  // statement), dated within 4 days. Several candidates: the one whose memo/payee matches the merchant,
+  // or the shared category when they all agree; otherwise no guess.
+  function qboLabel(t) {
+    var amt = Math.round(-Number(t.amount) * 100) / 100;
+    if (!st.qbo.length || !amt) { return ""; }
+    var c = st.qbo.filter(function (e) { return Math.abs(e.amt - amt) < 0.005 && Math.abs(days(e.date, t.txn_date)) <= 4; });
+    var full = window.SGSStmtParse.merchantKey(t.description);
+    // Not in QuickBooks yet: how QuickBooks categorized this merchant's other charges.
+    if (!c.length) { return amt > 0 && full.length >= 4 && (st.qboMerchant[full] || st.qboMerchant["~" + full.slice(0, 7)]) || ""; }
+    var key = full.slice(0, 8);
+    var hit = key ? c.filter(function (e) { return e.memo.indexOf(key) !== -1 || (e.name && key.indexOf(e.name.slice(0, 6)) !== -1); }) : [];
+    if (hit.length) { return hit[0].acct; }
+    return c.every(function (e) { return e.acct === c[0].acct; }) ? c[0].acct : "";
+  }
+  function labelList(extra) {
+    var cats = st.qboCats.length ? st.qboCats : OLD_LABELS;
+    var all = cats.concat(MONEY_LABELS.filter(function (l) { return cats.indexOf(l) === -1; }));
+    if (extra && all.indexOf(extra) === -1) { all.push(extra); }
+    return all;
+  }
+  function labelOptions(sel) {
+    var cats = st.qboCats.length ? st.qboCats : OLD_LABELS;
+    var o = function (l) { return "<option" + (l === sel ? " selected" : "") + ">" + esc(l) + "</option>"; };
+    var other = labelList(sel).filter(function (l) { return cats.indexOf(l) === -1; });
+    return '<optgroup label="' + (st.qboCats.length ? "QuickBooks categories" : "Expenses") + '">' + cats.map(o).join("") + "</optgroup>" +
+      '<optgroup label="Not an expense">' + other.map(o).join("") + "</optgroup>";
+  }
   // Statements whose period overlaps [a, b].
   function overlapping(a, b) { return st.statements.filter(function (s) { return (s.period_start || s.month) <= b && (s.period_end || lastDay(s.month.slice(0, 7))) >= a; }); }
   function coveredAfter(acctId, date) { return covered(acctId, date) && covered(acctId, addDays(date, 3)); }
@@ -213,9 +269,10 @@
 
     // 4. Everything else in the month.
     var rest = txns.filter(function (t) { return inMonth(t.txn_date) && !used[t.id]; });
-    var labeled = {}, unlabeled = [];
+    var labeled = {}, unlabeled = [], fromQbo = 0;
     rest.forEach(function (t) {
-      var l = labelOf(t);
+      var li = labelInfo(t), l = li.label;
+      if (li.src === "quickbooks") { fromQbo++; }
       if (l) { labeled[l] = labeled[l] || { label: l, n: 0, sum: 0 }; labeled[l].n++; labeled[l].sum += Number(t.amount); }
       else { unlabeled.push(t); }
     });
@@ -225,7 +282,7 @@
       month: mk, start: start, end: end, coverage: coverage, notes: notes, acct: acct,
       meta: metaOut, stripe: stripeOut, payments: payOut,
       labeled: Object.keys(labeled).map(function (k) { return labeled[k]; }).sort(function (a, b) { return a.sum - b.sum; }),
-      unlabeled: unlabeled, issues: issues,
+      unlabeled: unlabeled, issues: issues, fromQbo: fromQbo,
       txns: txns.filter(function (t) { return inMonth(t.txn_date); }).map(function (t) { return Object.assign({}, t, { _what: used[t.id] || labelOf(t) || "" }); })
     };
   }
@@ -388,12 +445,13 @@
       (p.waiting.length ? '<p class="muted" style="font-size:13px">' + p.waiting.length + " payment(s) go to a card whose statement for those days isn't uploaded yet.</p>" : "") +
       (p.matched.length ? "<details><summary>" + p.matched.length + " matched · " + money(p.matched.reduce(function (t, x) { return t + x.a.amt; }, 0)) + "</summary>" +
         table(["Paid", "To card", "Amount"], p.matched.map(function (x) { return row([dShort(x.a.date), "··" + esc(x.b.card), money(x.a.amt)]); })) + "</details>" : (p.bankOnly.length || p.cardOnly.length ? "" : '<p class="muted">No card payments this month.</p>'));
-    var opts = '<option value="">Label…</option>' + LABELS.map(function (l) { return "<option>" + esc(l) + "</option>"; }).join("") + '<option value="__new">Something else…</option>';
+    var opts = '<option value="">Label…</option>' + labelOptions("") + '<option value="__new">Something else…</option>';
     var otherInner =
       (r.unlabeled.length ? "<h3>Needs a label</h3>" + table(["Date", "Statement line", "Label", "Amount"], r.unlabeled.map(function (t) {
         var sel = writer ? '<select class="inp sm stm-label" data-t="' + t.id + '">' + opts + "</select>" : "—";
         return row([dShort(t.txn_date), esc(t.description) + "<small class='stm-acct-n'>" + esc(acctName(A(t.account_id))) + "</small>" + (writer ? '<span class="stm-m">' + sel + "</span>" : ""), sel, money(t.amount)], "warn");
       })).replace("stm-tbl", "stm-tbl stm-lbl") : '<p class="muted">Every other line has a label.</p>') +
+      (r.fromQbo ? '<p class="muted" style="font-size:13px">' + r.fromQbo + " line" + (r.fromQbo === 1 ? " uses its" : "s use their") + " QuickBooks category. Lines QuickBooks hasn't categorized yet are listed above; they pick it up once they're categorized there (synced hourly).</p>" : "") +
       (r.labeled.length ? "<h3>By label</h3>" + table(["Label", "Lines", "Total"], r.labeled.map(function (l) { return row([esc(l.label), String(l.n), money(l.sum)]); })) : "");
 
     var mOk = !m.cardOnly.length && !m.trackerOnly.length, sOk = !s.bankOnly.length && !s.stripeOnly.length, pOk = !p.bankOnly.length && !p.cardOnly.length;
@@ -464,9 +522,9 @@
     T.modal("<h2>" + esc(acctName(a)) + "</h2><p class='muted' style='margin:-8px 0 12px'>" + esc(dShort(s.period_start) + " – " + dShort(s.period_end)) + " · " + rows.length + " lines" +
       (s.opening_balance != null ? " · opening " + money(s.opening_balance) + " · closing " + money(s.closing_balance) : "") + "</p>" +
       table(["Date", "Line", "Label", "Amount"], rows.map(function (t) {
-        var l = labelOf(t);
-        var cell = ro() ? esc(l) : '<select class="inp sm" data-relabel="' + t.id + '"><option value="">' + (l ? "" : "Label…") + "</option>" +
-          LABELS.concat(l && LABELS.indexOf(l) === -1 ? [l] : []).map(function (x) { return "<option" + (x === l ? " selected" : "") + ">" + esc(x) + "</option>"; }).join("") + "</select>";
+        var li = labelInfo(t), l = li.label;
+        var cell = ro() ? esc(l) : '<select class="inp sm" data-relabel="' + t.id + '"><option value="">' + (l ? "" : "Label…") + "</option>" + labelOptions(l) + "</select>";
+        if (li.src === "quickbooks") { cell += "<small class='muted' style='display:block'>from QuickBooks</small>"; }
         return row([dShort(t.txn_date), esc(t.description), cell, money(t.amount)], t.amount > 0 ? "in" : "");
       })) +
       "<p class='muted' style='font-size:12px;margin-top:8px'>Meta charges, Stripe deposits and card payments are matched automatically; labels are for everything else. A label applies to every line from the same merchant.</p>" +
