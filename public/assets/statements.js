@@ -98,6 +98,14 @@
       st.links = await q(T.sb.from("bank_links").select("*").neq("status", "disconnected").order("created_at"));
       for (var i = 0; i < st.links.length; i++) {
         var l = st.links[i];
+        // Chase gives cards' balance as of the last statement: add the feed's charges and payments since.
+        l._since = null;
+        if (l.category === "credit" && l.balance_current != null && l.balance_as_of) {
+          var asOf = String(l.balance_as_of).slice(0, 10);
+          var newer = await q(T.sb.from("bank_txns").select("amount,status").eq("fc_account_id", l.fc_account_id).neq("status", "void").gt("txn_date", asOf));
+          l._since = { asOf: asOf, n: newer.length, pending: newer.filter(function (t) { return t.status === "pending"; }).length,
+            total: Math.round(newer.reduce(function (s, t) { return s + Number(t.amount); }, 0) * 100) / 100 };
+        }
         if (!l.account_id || !l.synced_at) { continue; }
         var first = await q(T.sb.from("bank_txns").select("txn_date").eq("fc_account_id", l.fc_account_id).order("txn_date").limit(1));
         var through = nyToday(new Date(l.synced_at));
@@ -344,8 +352,12 @@
     var acctOpts = function (sel) { return '<option value="">Not used in checks</option>' + st.accounts.map(function (a) { return '<option value="' + a.id + '"' + (a.id === sel ? " selected" : "") + ">" + esc(acctName(a)) + "</option>"; }).join(""); };
     var bal = function (l) {
       if (l.balance_current == null) { return '<span class="muted">Balance pending</span>'; }
-      return l.category === "credit" ? "<b>" + money(Math.abs(l.balance_current)) + "</b> <small class='muted'>owed</small>" :
-        "<b>" + money(l.balance_current) + "</b>" + (l.balance_available != null && l.balance_available !== l.balance_current ? " <small class='muted'>" + money(l.balance_available) + " available</small>" : "");
+      if (l.category === "credit") {
+        var sc = l._since, owed = -(Number(l.balance_current) + (sc ? sc.total : 0));
+        return "<b>" + money(owed) + "</b> <small class='muted'>owed</small>" + (sc && sc.n ?
+          "<br><small class='muted'>" + money(Math.abs(l.balance_current)) + " on " + esc(dShort(sc.asOf)) + " + " + sc.n + " newer" + (sc.pending ? " (" + sc.pending + " pending)" : "") + "</small>" : "");
+      }
+      return "<b>" + money(l.balance_current) + "</b>" + (l.balance_available != null && l.balance_available !== l.balance_current ? " <small class='muted'>" + money(l.balance_available) + " available</small>" : "");
     };
     var html = '<div class="panel stm-check"><h2><span>Live from Chase</span>' + (links.length ? '<span class="badge ok">Connected</span>' : '<span class="badge">Not connected</span>') + "</h2>";
     if (!st.feed) {
@@ -357,7 +369,7 @@
         return row([
           esc((l.display_name || l.institution || "Account") + (l.last4 ? " ··" + l.last4 : "")) + (l.last_error ? "<br><small class='bad'>" + esc(l.last_error) + "</small>" : l.status !== "active" ? "<br><small class='bad'>Chase access ended: connect again</small>" : ""),
           bal(l),
-          esc(ago(l.synced_at)),
+          esc(ago(l.synced_at)) + (l.category === "credit" && l.balance_as_of ? "<br><small class='muted'>Chase balance from " + esc(dShort(String(l.balance_as_of).slice(0, 10))) + "</small>" : ""),
           writer ? '<select class="inp sm" data-map="' + esc(l.fc_account_id) + '">' + acctOpts(l.account_id) + "</select>" : esc(acctName(byId(st.accounts, l.account_id))),
           (writer ? '<a href="#" data-unlink="' + esc(l.fc_account_id) + '" class="danger">Disconnect</a>' : "")
         ]);

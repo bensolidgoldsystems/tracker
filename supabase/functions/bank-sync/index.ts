@@ -101,7 +101,7 @@ async function saveAccount(a: any, extra: Record<string, unknown> = {}) {
     row.balance_available = bal.type === "cash" ? usd(bal.cash?.available) : null;
     row.balance_as_of = iso(bal.as_of);
   }
-  if (a.balance_refresh?.status === "succeeded") row.balance_refreshed_at = iso(a.balance_refresh.last_attempted_at);
+  if (a.balance_refresh?.status === "succeeded" && !row.balance_refreshed_at) row.balance_refreshed_at = iso(a.balance_refresh.last_attempted_at);
   const { error } = await db.from("bank_links").upsert(row, { onConflict: "fc_account_id" });
   if (error) throw error;
 }
@@ -133,7 +133,10 @@ async function sync(force: boolean) {
       let a = await stripe("GET", "/financial_connections/accounts/" + link.fc_account_id);
       const now = Date.now() / 1000;
       const can = (r: any) => !r || !r.next_refresh_available_at || r.next_refresh_available_at <= now;
-      const lastBal = link.balance_refreshed_at ? new Date(link.balance_refreshed_at).getTime() / 1000 : 0;
+      // Last balance refresh that finished: Stripe's record wins (the refresh call below answers "pending",
+      // so the row saved after it can't record the success itself).
+      const okBal = a.balance_refresh?.status === "succeeded" ? a.balance_refresh.last_attempted_at || 0 : 0;
+      const lastBal = Math.max(link.balance_refreshed_at ? new Date(link.balance_refreshed_at).getTime() / 1000 : 0, okBal);
       const feats: [string, string][] = [];
       if (a.status === "active" && can(a.balance_refresh) && a.balance_refresh?.status !== "pending" && (force || now - lastBal > BALANCE_EVERY_H * 3600)) feats.push(["features[]", "balance"]);
       if (a.status === "active" && force && can(a.transaction_refresh) && a.transaction_refresh?.status !== "pending") feats.push(["features[]", "transactions"]);
@@ -145,7 +148,7 @@ async function sync(force: boolean) {
         try { await stripe("POST", "/financial_connections/accounts/" + a.id + "/subscribe", [["features[]", "transactions"]]); } catch (_) { /* retried next run */ }
       }
       const n = await pullTxns(link);
-      await saveAccount(a, { synced_at: new Date().toISOString(), last_error: "" });
+      await saveAccount(a, { synced_at: new Date().toISOString(), last_error: "", ...(lastBal ? { balance_refreshed_at: iso(lastBal) } : {}) });
       out.push({ account: link.fc_account_id, txns: n, refreshing: feats.map((f) => f[1]) });
     } catch (e) {
       const msg = String((e as Error).message || e).slice(0, 500);
