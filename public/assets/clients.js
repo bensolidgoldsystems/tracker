@@ -147,7 +147,8 @@
   /* ================= CLIENT LIST ================= */
   function renderList() {
     var current = data.clients.filter(function (c) { return status(c) !== "churned"; });
-    var mrr = current.reduce(function (s, c) { return s + monthlyOf(c); }, 0);
+    // Only clients whose ads are live right now count toward the total.
+    var mrr = current.filter(function (c) { return adsState(c.id) === "live"; }).reduce(function (s, c) { return s + monthlyOf(c); }, 0);
     var ppl = current.filter(function (c) { return perLeadOf(c).length; }).length;
     var viaPartner = current.filter(function (c) { return c.partner_id; }).length;
 
