@@ -239,7 +239,9 @@
     for (var m = 0; m <= now.getMonth(); m++) { var mt = monthTotals(monthKey(y, m)); ytd += mt.income; bars.push({ m: M3[m], v: mt.income, net: mt.net }); }
     var max = Math.max.apply(null, bars.map(function (b) { return b.v; }).concat([1]));
     var current = d.clients.filter(function (c) { return statusOf(c) !== "churned"; });
-    var mrr = current.filter(function (c) { return statusOf(c) !== "paused"; }).reduce(function (s, c) {
+    // Same rule as the Clients page: only clients whose ads are live right now count.
+    var earning = current.filter(function (c) { return window.SGSAds.state(d.events, c.id) === "live" && monthlyServices(c.id).length; });
+    var mrr = earning.reduce(function (s, c) {
       return s + monthlyServices(c.id).reduce(function (a, x) { return a + Number(x.price || 0); }, 0);
     }, 0);
 
@@ -256,7 +258,7 @@
         })() +
         kpi("Net this month", money(t.net), "Revenue + prepaid − spend − payouts", t.net < 0 ? "bad" : "") +
         kpi("Revenue " + y + " to date", money(ytd), "") +
-        kpi("Monthly recurring", money(mrr), current.length + " current clients") +
+        kpi("Monthly recurring", money(mrr), earning.length + " client" + (earning.length === 1 ? "" : "s") + " with ads live") +
       "</div>" +
       '<div class="ov-grid"><div>' +
         '<div class="panel"><h2>Needs attention</h2><ul class="todo scroll-block" id="ovTodo">' + attention(key, leadsNew) + "</ul></div>" +
