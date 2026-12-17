@@ -491,6 +491,8 @@ a.al-row:hover{background:var(--card)}
 .al-dates{display:flex;gap:10px;flex-wrap:wrap}
 .al-dates label{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
 .al-dates .inp{padding:6px 10px;width:auto}
+.al-dates .al-days,.al-quick .al-days{width:64px;margin:0;padding:5px 8px;text-align:center}
+.al-quick .al-quickdays{margin:0;display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
 .al-dates-m{margin:14px 0 10px}
 .al-quick{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px}
 .al-check{display:flex;align-items:center;gap:8px;font-size:14px;margin:8px 0}

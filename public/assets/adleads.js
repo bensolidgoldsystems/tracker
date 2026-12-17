@@ -5,8 +5,8 @@
 (function () {
   "use strict";
   var T = null;
-  var RANGES = [["7", "Last 7 days"], ["month", "This month"], ["30", "Last 30 days"], ["year", "This year"], ["all", "All time"], ["custom", "Custom"]];
-  var view = { range: "month", from: "", to: "", q: "" };
+  var RANGES = [["7", "Last 7 days"], ["month", "This month"], ["30", "Last 30 days"], ["year", "This year"], ["all", "All time"], ["days", "Custom days"], ["custom", "Custom dates"]];
+  var view = { range: "month", from: "", to: "", days: 14, q: "" };
   var d = null, el = null;
   var SGS = (window.SGS_CONFIG && window.SGS_CONFIG.sgsMeta) || { adAccounts: [], pages: [] };
   var sgsView = { by: "campaign", sort: "spend" };
@@ -36,12 +36,19 @@
   function longDate(day) { return new Date(day + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }); }
   function today() { return ymd(new Date()); }
 
+  // "Last N days" the way Meta counts it: N full days ending yesterday (today isn't included).
+  function lastDays(n) {
+    var now = new Date(), y = now.getFullYear(), m = now.getMonth(), dd = now.getDate();
+    return [ymd(new Date(y, m, dd - n)), ymd(new Date(y, m, dd - 1))];
+  }
+  // A typed number of days, or 0 if it isn't usable yet.
+  function dayCount(v) { var n = parseInt(String(v).replace(/\D/g, ""), 10); return n >= 1 ? Math.min(n, 3650) : 0; }
   /* The window being looked at, as [from, to] calendar days (inclusive). */
   function windowDays() {
     var now = new Date();
     if (view.range === "month") { return [ymd(new Date(now.getFullYear(), now.getMonth(), 1)), today()]; }
-    if (view.range === "7") { return [ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6)), today()]; }
-    if (view.range === "30") { return [ymd(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29)), today()]; }
+    if (view.range === "7" || view.range === "30") { return lastDays(Number(view.range)); }
+    if (view.range === "days") { return lastDays(view.days); }
     if (view.range === "year") { return [now.getFullYear() + "-01-01", today()]; }
     if (view.range === "custom") {
       var f = view.from || ymd(new Date(now.getFullYear(), now.getMonth(), 1)), t = view.to || today();
@@ -158,6 +165,7 @@
     return '<div class="al-range"><div class="seg" role="group" aria-label="Date range">' + RANGES.map(function (r) {
       return '<button class="seg-b' + (view.range === r[0] ? " on" : "") + '" data-range="' + r[0] + '">' + r[1] + "</button>";
     }).join("") + "</div>" +
+      (view.range === "days" ? '<div class="al-dates"><label>Last <input class="inp al-days" id="alDays" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="Number of days" value="' + view.days + '"> days</label></div>' : "") +
       (view.range === "custom" ? '<div class="al-dates"><label>From <input class="inp" type="date" id="alFrom" value="' + w[0] + '" max="' + today() + '"></label>' +
         '<label>To <input class="inp" type="date" id="alTo" value="' + w[1] + '" max="' + today() + '"></label></div>' : "") + "</div>";
   }
@@ -166,8 +174,23 @@
       b.onclick = function () {
         if (b.dataset.range === "custom" && view.range !== "custom") { var w = windowDays(); view.from = w[0] < "1000" ? today().slice(0, 8) + "01" : w[0]; view.to = w[1] > today() ? today() : w[1]; }
         view.range = b.dataset.range; redraw();
+        if (view.range === "days" && $("alDays")) { $("alDays").focus(); $("alDays").select(); }
       };
     });
+    var di = $("alDays"), dt;
+    if (di) {
+      di.oninput = function () {
+        clearTimeout(dt);
+        dt = setTimeout(function () {
+          var n = dayCount(di.value);
+          if ($("alDays") !== di || !n || n === view.days) { return; }
+          var had = document.activeElement === di;
+          view.days = n; redraw();
+          var i = $("alDays");
+          if (had && i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+        }, 400);
+      };
+    }
     ["alFrom", "alTo"].forEach(function (id) {
       var i = $(id);
       if (i) { i.onchange = function () { if (i.value) { view[id === "alFrom" ? "from" : "to"] = i.value; redraw(); } }; }
@@ -245,8 +268,8 @@
       if (l._q === undefined) { l._q = ([l.name, l.email, l.phone, l.campaign_name, l.ad_name, l.form_name].join(" ") + " " + JSON.stringify(l.fields || [])).toLowerCase(); }
       return l._q.indexOf(qv) !== -1;
     });
-    var n0 = new Date(), wk = ymd(new Date(n0.getFullYear(), n0.getMonth(), n0.getDate() - 6));
-    var week = s.all.filter(function (l) { return l._day >= wk && !l.voided_at; }).length;
+    var wk = lastDays(7);
+    var week = s.all.filter(function (l) { return between(l._day, wk) && !l.voided_at; }).length;
 
     el.innerHTML = '<div class="cl-wrap al">' +
       '<a class="back" href="#adleads">← Client Leads</a>' +
@@ -400,8 +423,9 @@
       '<p class="muted" style="margin-top:0">A branded PDF you can send to the client: leads, ad spend and every lead\'s details for the dates you pick.</p>' +
       '<div class="al-dates al-dates-m"><label>From <input class="inp" type="date" id="rpFrom" value="' + from + '" max="' + today() + '"></label>' +
       '<label>To <input class="inp" type="date" id="rpTo" value="' + to + '" max="' + today() + '"></label></div>' +
-      '<div class="al-quick">' + [["Last 7 days", 6], ["Last 14 days", 13], ["Last 30 days", 29]].map(function (p) { return '<button type="button" class="btn sm" data-days="' + p[1] + '">' + p[0] + "</button>"; }).join("") +
-        '<button type="button" class="btn sm" data-month="0">This month</button><button type="button" class="btn sm" data-month="1">Last month</button></div>' +
+      '<div class="al-quick">' + [["Last 7 days", 7], ["Last 14 days", 14], ["Last 30 days", 30]].map(function (p) { return '<button type="button" class="btn sm" data-days="' + p[1] + '">' + p[0] + "</button>"; }).join("") +
+        '<button type="button" class="btn sm" data-month="0">This month</button><button type="button" class="btn sm" data-month="1">Last month</button>' +
+        '<label class="al-quickdays">Last <input class="inp al-days" id="rpDays" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="Number of days"> days</label></div>' +
       '<label class="al-check"><input type="checkbox" id="rpSpend" checked> Show ad spend and cost per lead</label>' +
       '<label class="al-check"><input type="checkbox" id="rpLeads" checked> List every lead with contact info and answers</label>' +
       '<p class="muted" id="rpSum" style="margin-bottom:0"></p>' +
@@ -412,7 +436,9 @@
       var s = statsFor(c, f <= t ? [f, t] : [t, f]);
       $("rpSum").textContent = s.total + " lead" + (s.total === 1 ? "" : "s") + " · " + money2(s.spend) + " ad spend in these dates.";
     }
-    document.querySelectorAll("[data-days]").forEach(function (b) { b.onclick = function () { $("rpFrom").value = ymd(new Date(Date.now() - Number(b.dataset.days) * 864e5)); $("rpTo").value = today(); sum(); }; });
+    function setDays(n) { var r = lastDays(n); $("rpFrom").value = r[0]; $("rpTo").value = r[1]; sum(); }
+    document.querySelectorAll("[data-days]").forEach(function (b) { b.onclick = function () { setDays(Number(b.dataset.days)); }; });
+    $("rpDays").oninput = function () { var n = dayCount($("rpDays").value); if (n) { setDays(n); } };
     document.querySelectorAll("[data-month]").forEach(function (b) {
       b.onclick = function () {
         var n = new Date(), m = new Date(n.getFullYear(), n.getMonth() - Number(b.dataset.month), 1);
